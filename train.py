@@ -79,16 +79,27 @@ def main():
     if len(train_loader) == 0:
         raise SystemExit("Fewer training crops than one batch.")
 
+    last = out / "last.pt"
+    if last.exists() and not args.resume:
+        step = torch.load(last, map_location="cpu")["step"]
+        if step >= 1000:    # a real run, not a quick check
+            raise SystemExit(f"{last} already holds step {step}. Add --resume to "
+                             "continue it, or use a new --out folder.")
+
     net = BurstNet().to(device)
     optimizer = torch.optim.Adam(net.parameters(), lr=args.lr)
     start = 0
     if args.resume:
-        saved = torch.load(out / "last.pt", map_location=device)
+        saved = torch.load(last, map_location=device)
+        planned = saved.get("steps", args.steps)
+        if planned != args.steps:    # the learning-rate schedule depends on it
+            raise SystemExit(f"This run was started with --steps {planned}.")
         net.load_state_dict(saved["net"])
         optimizer.load_state_dict(saved["optimizer"])
         start = saved["step"]
         if start >= args.steps:
-            raise SystemExit(f"Already at step {start}; pass a larger --steps.")
+            raise SystemExit(f"Already at step {start}; nothing left to do.")
+    torch.manual_seed(start)    # a resumed run draws new crops and noise, not repeats
     print(f"device {device}, {len(train_data)} training crops, "
           f"{sum(q.numel() for q in net.parameters()):,} parameters", flush=True)
 
@@ -114,14 +125,19 @@ def main():
             left = per * (args.steps - step) / 3600
             print(f"{per:.3f} s per step, about {left:.1f} h left", flush=True)
         if step % 100 == 0:
+            if not np.isfinite(running).all():
+                raise SystemExit(f"Loss is not finite near step {step}. Stopped; "
+                                 "the last checkpoint was not overwritten.")
             print(f"step {step}  loss {np.mean(running):.4f}", flush=True)
             running = []
         if step % args.val_every == 0 or step == args.steps:
             s = validate(net, val_loader, device, out / f"step_{step:06d}.png")
             print(f"step {step}  PSNR: one frame {s['frame']:.2f}, average "
                   f"{s['average']:.2f}, network {s['network']:.2f} dB", flush=True)
-            torch.save({"net": net.state_dict(), "step": step,
-                        "optimizer": optimizer.state_dict()}, out / "last.pt")
+            # Write to a second file, then swap, so a crash cannot ruin last.pt.
+            torch.save({"net": net.state_dict(), "step": step, "steps": args.steps,
+                        "optimizer": optimizer.state_dict()}, out / "last.tmp")
+            (out / "last.tmp").replace(last)
 
 
 if __name__ == "__main__":
