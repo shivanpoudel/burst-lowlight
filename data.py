@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from align import align_burst
 from noise import add_noise, srgb_to_linear
 
 STORED = 160
@@ -23,9 +24,11 @@ def log_uniform(rng, low, high):
 
 
 class BurstDataset(Dataset):
-    def __init__(self, path, K=4, max_shift=6, fixed=False, limit=None):
+    def __init__(self, path, K=4, max_shift=6, fixed=False, limit=None,
+                 align=True):
         assert max_shift <= MARGIN
         self.path, self.K, self.max_shift, self.fixed = path, K, max_shift, fixed
+        self.align = align
         size = np.memmap(path, np.uint8, "r").size // (STORED * STORED * 3)
         self.n = min(size, limit or size)
         # When limited, spread the picks over the whole file.
@@ -60,6 +63,8 @@ class BurstDataset(Dataset):
         target = clean[MARGIN:MARGIN + CROP, MARGIN:MARGIN + CROP]
 
         burst = np.stack(frames)                              # K, H, W, 3
+        if self.align:
+            burst = align_burst(burst, self.max_shift)
         burst = burst.transpose(0, 3, 1, 2).copy()            # K, 3, H, W
         target = target.transpose(2, 0, 1).copy()             # 3, H, W
         return (torch.tensor(burst, dtype=torch.float32),

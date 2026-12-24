@@ -36,11 +36,15 @@ def to_srgb(x):
 def validate(net, loader, device, picture=None):
     """Score one frame, the naive average, and the network on photos never trained on."""
     net.eval()
-    scores = {"frame": [], "average": [], "network": []}
+    scores = {"frame": [], "average": [], "network": [], "copies": []}
     for i, (burst, noise, target) in enumerate(loader):
         burst, noise, target = burst.to(device), noise.to(device), target.to(device)
         results = {"frame": burst[:, 0], "average": burst.mean(1),
                    "network": net(burst, noise)}
+        # If copies of frame 0 score as well as the real burst, the extra frames
+        # are being ignored.
+        copies = net(burst[:, :1].expand_as(burst), noise)
+        scores["copies"].append(psnr_each(copies, target).cpu())
         for name, image in results.items():
             scores[name].append(psnr_each(image, target).cpu())
         if picture and i == 0:   # columns: one frame, average, network, clean
@@ -63,6 +67,7 @@ def main():
     p.add_argument("--val-every", type=int, default=1000)
     p.add_argument("--out", default="runs/stage1")
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--no-align", action="store_true", help="skip frame alignment")
     args = p.parse_args()
 
     device = ("cuda" if torch.cuda.is_available()
@@ -70,8 +75,9 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    train_data = BurstDataset(args.train)
-    val_data = BurstDataset(args.val, fixed=True, limit=256)
+    train_data = BurstDataset(args.train, align=not args.no_align)
+    val_data = BurstDataset(args.val, fixed=True, limit=256,
+                            align=not args.no_align)
     train_loader = DataLoader(train_data, args.batch, shuffle=True, drop_last=True,
                               num_workers=args.workers,
                               persistent_workers=args.workers > 0)
@@ -94,6 +100,9 @@ def main():
         planned = saved.get("steps", args.steps)
         if planned != args.steps:    # the learning-rate schedule depends on it
             raise SystemExit(f"This run was started with --steps {planned}.")
+        if saved.get("align", False) == args.no_align:
+            raise SystemExit("This run used a different alignment setting; "
+                             "add or remove --no-align.")
         net.load_state_dict(saved["net"])
         optimizer.load_state_dict(saved["optimizer"])
         start = saved["step"]
@@ -133,9 +142,11 @@ def main():
         if step % args.val_every == 0 or step == args.steps:
             s = validate(net, val_loader, device, out / f"step_{step:06d}.png")
             print(f"step {step}  PSNR: one frame {s['frame']:.2f}, average "
-                  f"{s['average']:.2f}, network {s['network']:.2f} dB", flush=True)
+                  f"{s['average']:.2f}, network {s['network']:.2f}, "
+                  f"network on copies of frame 0 {s['copies']:.2f} dB", flush=True)
             # Write to a second file, then swap, so a crash cannot ruin last.pt.
             torch.save({"net": net.state_dict(), "step": step, "steps": args.steps,
+                        "align": not args.no_align,
                         "optimizer": optimizer.state_dict()}, out / "last.tmp")
             (out / "last.tmp").replace(last)
 
